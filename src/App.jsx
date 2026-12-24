@@ -1,14 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Clock, Users, FileText, LogOut, LogIn, UserPlus, Edit2, Trash2, Save, X, Plus, Search, Download, MapPin, AlertTriangle, Wrench, Stethoscope, PartyPopper, Palmtree, Home, CalendarClock, Eye, EyeOff, HandCoins, ClipboardList, CheckCircle2, XCircle, Hourglass, Lock, Unlock, ShieldCheck, Mail } from 'lucide-react';
+import { Clock, Users, FileText, LogOut, LogIn, UserPlus, Edit2, Trash2, Save, X, Plus, Search, Download, MapPin, AlertTriangle, Wrench, Stethoscope, PartyPopper, Palmtree, Home, CalendarClock, Eye, EyeOff, HandCoins, ClipboardList, CheckCircle2, XCircle, Hourglass, Lock, Unlock, ShieldCheck, Mail, Copy, Check, MessageCircle } from 'lucide-react';
 import { MapContainer, TileLayer, Marker } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { montarMensagemWhatsapp } from './lib/mensagemWhatsapp.js';
 import { JORNADA_DIARIA_HORAS, getDayMetrics, formatHoras, getDiaSemana, calcularInconsistencias } from './lib/pontoCalc.js';
 
 // Identificador de versão — usado para confirmar visualmente qual versão do código está rodando
-const APP_VERSION = 'v7.15-abono-integral-sem-marcacoes';
+const APP_VERSION = 'v7.16-mensagem-whatsapp-link-correcao';
 
 // Ícone customizado do marcador (evita o bug clássico do Leaflet + Vite com os
 // ícones padrão, que não carregam corretamente após o build).
@@ -51,6 +52,27 @@ const supabaseRequest = async (table, method = 'GET', { query = '', body = null 
 // Chaves usadas no localStorage do dispositivo. O sufixo "_v1" existe para
 // facilitar uma futura migração de formato sem quebrar dados já salvos.
 const SESSION_STORAGE_KEY = 'ponto_session_v1';
+const DEEPLINK_CORRIGIR_KEY = 'ponto_deeplink_corrigir_v1';
+
+// Link enviado pelo admin (ex.: https://app/?corrigir=2026-10-22). Lê a data,
+// guarda na sessão (sobrevive a um recarregamento antes do login) e limpa o
+// parâmetro da barra de endereço.
+const lerLinkCorrecaoDaUrl = () => {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const data = params.get('corrigir');
+    if (data && /^\d{4}-\d{2}-\d{2}$/.test(data)) {
+      sessionStorage.setItem(DEEPLINK_CORRIGIR_KEY, data);
+      params.delete('corrigir');
+      const resto = params.toString();
+      window.history.replaceState(null, '', window.location.pathname + (resto ? `?${resto}` : '') + window.location.hash);
+      return data;
+    }
+    return sessionStorage.getItem(DEEPLINK_CORRIGIR_KEY) || null;
+  } catch (e) {
+    return null;
+  }
+};
 const SNAPSHOT_STORAGE_KEY = 'ponto_data_snapshot_v1';
 const OFFLINE_QUEUE_STORAGE_KEY = 'ponto_offline_queue_v1';
 const OFFLINE_CREDENTIALS_STORAGE_KEY = 'ponto_offline_credentials_v1';
@@ -401,6 +423,8 @@ const ControlePonto = () => {
   // inconsistências de horário, ficando pendente de aprovação do admin)
   const [pendingMonth, setPendingMonth] = useState(String(nowParaDefaults.getMonth() + 1).padStart(2, '0'));
   const [pendingYear, setPendingYear] = useState(String(nowParaDefaults.getFullYear()));
+  const [linkCorrecao, setLinkCorrecao] = useState(() => lerLinkCorrecaoDaUrl());
+  const [mensagemCopiada, setMensagemCopiada] = useState(false);
   const [myCorrectionModalOpen, setMyCorrectionModalOpen] = useState(false);
   const [myCorrectionDate, setMyCorrectionDate] = useState('');
   const [myCorrectionOriginalDia, setMyCorrectionOriginalDia] = useState(null);
@@ -1843,6 +1867,37 @@ const ControlePonto = () => {
     setMyCorrectionModalOpen(true);
   };
 
+  // Abre a correção do dia indicado no link (?corrigir=AAAA-MM-DD) assim que
+  // o funcionário estiver logado e os dados carregados. Se o dia já não tem
+  // pendência (ou a correção já foi enviada), só avisa e leva às pendências.
+  useEffect(() => {
+    if (!linkCorrecao || isLoading || showLogin || !currentUser) return;
+    const data = linkCorrecao;
+    setLinkCorrecao(null);
+    try { sessionStorage.removeItem(DEEPLINK_CORRIGIR_KEY); } catch (e) { /* ignora */ }
+    if (currentUser.profile !== 'employee') return;
+
+    const [ano, mes, dia] = data.split('-');
+    setPendingMonth(mes);
+    setPendingYear(ano);
+    setActiveView('mypendencias');
+
+    const resultado = generateInconsistencies(currentUser.id, mes, ano);
+    const inc = resultado ? resultado.inconsistencias.find(i => i.date === data) : null;
+    const resolvivel = !!inc && (inc.status === 'incompleto' || inc.status === 'sem-registro');
+    const correcao = correcoesPendentes.find(c => c.userId === currentUser.id && c.date === data);
+
+    if (!resolvivel) {
+      alert(`O dia ${dia}/${mes}/${ano} não tem mais pendência para corrigir.`);
+      return;
+    }
+    if (correcao && correcao.status !== 'rejeitado') {
+      alert(`A correção do dia ${dia}/${mes}/${ano} já foi enviada e está aguardando aprovação.`);
+      return;
+    }
+    openMyCorrectionModal(inc);
+  }, [linkCorrecao, isLoading, showLogin, currentUser]);
+
   const closeMyCorrectionModal = () => {
     setMyCorrectionModalOpen(false);
     setMyCorrectionError('');
@@ -2360,6 +2415,67 @@ const ControlePonto = () => {
       }
     }
     return meses;
+  };
+
+  // Mensagem de WhatsApp com todas as pendências (últimos 3 meses) de um
+  // funcionário, cada uma com link direto para corrigir. Ignora dias cuja
+  // correção já foi enviada e aguarda aprovação do admin.
+  const gerarMensagemWhatsapp = (userId) => {
+    const user = users.find(u => u.id === userId);
+    if (!user) return null;
+    const pendencias = [];
+    getMesesComInconsistencia(userId).forEach(({ mes, ano }) => {
+      const resultado = generateInconsistencies(userId, mes, ano);
+      (resultado ? resultado.inconsistencias : []).forEach((inc) => {
+        const aguardando = correcoesPendentes.some(c => c.userId === userId && c.date === inc.date && c.status === 'pendente');
+        if (aguardando) return;
+        pendencias.push({
+          date: inc.date,
+          diaSemana: inc.diaSemana.nome.toLowerCase(),
+          motivo: inc.motivo,
+          resolvivel: inc.status === 'incompleto' || inc.status === 'sem-registro',
+        });
+      });
+    });
+    if (pendencias.length === 0) return null;
+    pendencias.sort((a, b) => a.date.localeCompare(b.date));
+    return {
+      total: pendencias.length,
+      texto: montarMensagemWhatsapp({ nome: user.name, pendencias, appUrl: `${window.location.origin}/` }),
+    };
+  };
+
+  const copiarMensagemWhatsapp = async (userId) => {
+    const msg = gerarMensagemWhatsapp(userId);
+    if (!msg) return;
+    let copiou = false;
+    try {
+      await navigator.clipboard.writeText(msg.texto);
+      copiou = true;
+    } catch (e) {
+      try {
+        const area = document.createElement('textarea');
+        area.value = msg.texto;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        copiou = document.execCommand('copy');
+        document.body.removeChild(area);
+      } catch (e2) { /* cai no prompt abaixo */ }
+    }
+    if (!copiou) {
+      window.prompt('Não consegui copiar sozinho. Copie a mensagem abaixo:', msg.texto);
+      return;
+    }
+    setMensagemCopiada(true);
+    setTimeout(() => setMensagemCopiada(false), 2500);
+  };
+
+  const abrirMensagemNoWhatsapp = (userId) => {
+    const msg = gerarMensagemWhatsapp(userId);
+    if (!msg) return;
+    window.open(`https://wa.me/?text=${encodeURIComponent(msg.texto)}`, '_blank', 'noopener');
   };
 
   const getHomeSummary = () => {
@@ -3829,6 +3945,33 @@ const ControlePonto = () => {
                   </div>
 
                   <div className="p-6">
+                    {(() => {
+                      const msgWpp = gerarMensagemWhatsapp(inconsistencyUser);
+                      if (!msgWpp) return null;
+                      return (
+                        <div className="mb-4 bg-green-50 border border-green-200 rounded-lg p-3">
+                          <p className="text-xs text-green-800 mb-2">
+                            Mensagem para {resultado.user.name} com {msgWpp.total} {msgWpp.total === 1 ? 'pendência' : 'pendências'} (últimos 3 meses), cada uma com link direto para corrigir.
+                          </p>
+                          <div className="flex gap-2">
+                            <button
+                              onClick={() => copiarMensagemWhatsapp(inconsistencyUser)}
+                              className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 bg-white border border-green-300 text-green-800 text-xs font-semibold rounded-lg hover:bg-green-100 transition-colors"
+                            >
+                              {mensagemCopiada ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                              {mensagemCopiada ? 'Copiado!' : 'Copiar mensagem'}
+                            </button>
+                            <button
+                              onClick={() => abrirMensagemNoWhatsapp(inconsistencyUser)}
+                              className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 bg-green-600 text-white text-xs font-semibold rounded-lg hover:bg-green-700 transition-colors"
+                            >
+                              <MessageCircle className="w-4 h-4" />
+                              Abrir no WhatsApp
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
                     {resultado.inconsistencias.length === 0 ? (
                       <p className="text-center text-gray-500 py-8">
                         ✅ Nenhuma inconsistência encontrada neste período.
