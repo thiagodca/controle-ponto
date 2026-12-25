@@ -9,7 +9,7 @@ import { montarMensagemWhatsapp } from './lib/mensagemWhatsapp.js';
 import { JORNADA_DIARIA_HORAS, getDayMetrics, formatHoras, getDiaSemana, calcularInconsistencias } from './lib/pontoCalc.js';
 
 // Identificador de versão — usado para confirmar visualmente qual versão do código está rodando
-const APP_VERSION = 'v7.16-mensagem-whatsapp-link-correcao';
+const APP_VERSION = 'v7.17-carregamento-paralelo';
 
 // Ícone customizado do marcador (evita o bug clássico do Leaflet + Vite com os
 // ícones padrão, que não carregam corretamente após o build).
@@ -478,35 +478,50 @@ const ControlePonto = () => {
     setIsLoading(true);
     setLoadError('');
     try {
-      const usuarios = await supabaseRequest('usuarios', 'GET', { query: '?select=id,name,email,profile,first_access,created_at&order=created_at.asc' });
+      // As consultas são independentes: rodam todas ao mesmo tempo (antes eram
+      // uma após a outra, e o app levava vários segundos para carregar).
+      const [
+        usuarios, registros, feriadosDb, atestadosDb, abonosDb, correcoesDb,
+        aceitesDb, reaberturasDb, feriasDb, alertasDb, alertasInconsBruto,
+      ] = await Promise.all([
+        supabaseRequest('usuarios', 'GET', { query: '?select=id,name,email,profile,first_access,created_at&order=created_at.asc' }),
+        supabaseRequest('registros_ponto', 'GET', { query: '?select=*&order=datetime.asc' }),
+        supabaseRequest('feriados', 'GET', { query: '?select=*' }),
+        supabaseRequest('atestados', 'GET', { query: '?select=*' }),
+        supabaseRequest('horas_abonadas', 'GET', { query: '?select=*' }),
+        supabaseRequest('correcoes_pendentes', 'GET', { query: '?select=*&order=created_at.asc' }),
+        supabaseRequest('aceites_espelho', 'GET', { query: '?select=*' }),
+        supabaseRequest('reaberturas_espelho', 'GET', { query: '?select=*&order=created_at.desc' }),
+        supabaseRequest('ferias', 'GET', { query: '?select=*' }),
+        supabaseRequest('alertas_horas_extras', 'GET', { query: '?select=*' }),
+        // Recurso novo: se a tabela ainda não existir no banco (SQL não
+        // rodado), o app não pode parar de carregar — só fica sem o recurso.
+        supabaseRequest('alertas_inconsistencia', 'GET', { query: '?select=*' }).catch((e) => {
+          console.warn('Avisos de inconsistência indisponíveis (tabela ainda não criada?):', e.message);
+          return [];
+        }),
+      ]);
+
       const usuariosMapeados = (usuarios || []).map(dbUserToApp);
 
-      const registros = await supabaseRequest('registros_ponto', 'GET', { query: '?select=*&order=datetime.asc' });
       const registrosMapeados = (registros || []).map(dbRecordToApp);
 
-      const feriadosDb = await supabaseRequest('feriados', 'GET', { query: '?select=*' });
       const holidaysMapeados = (feriadosDb || []).map(f => ({ date: f.date, description: f.description }));
 
-      const atestadosDb = await supabaseRequest('atestados', 'GET', { query: '?select=*' });
       const atestadosMapeados = (atestadosDb || []).map(a => ({
         id: a.id, userId: a.user_id, date: a.date, hours: parseFloat(a.hours), justification: a.justification
       }));
 
-      const abonosDb = await supabaseRequest('horas_abonadas', 'GET', { query: '?select=*' });
       const abonosMapeados = (abonosDb || []).map(a => ({
         id: a.id, userId: a.user_id, date: a.date, hours: parseFloat(a.hours), justification: a.justification
       }));
 
-      const correcoesDb = await supabaseRequest('correcoes_pendentes', 'GET', { query: '?select=*&order=created_at.asc' });
       const correcoesMapeadas = (correcoesDb || []).map(dbCorrecaoToApp);
 
-      const aceitesDb = await supabaseRequest('aceites_espelho', 'GET', { query: '?select=*' });
       const aceitesMapeados = (aceitesDb || []).map(dbAceiteToApp);
 
-      const reaberturasDb = await supabaseRequest('reaberturas_espelho', 'GET', { query: '?select=*&order=created_at.desc' });
       const reaberturasMapeadas = (reaberturasDb || []).map(dbReaberturaToApp);
 
-      const feriasDb = await supabaseRequest('ferias', 'GET', { query: '?select=*' });
       const feriasMapeadas = (feriasDb || []).map(v => ({
         id: v.id,
         userId: v.user_id,
@@ -515,7 +530,6 @@ const ControlePonto = () => {
         endDate: v.end_date,
       }));
 
-      const alertasDb = await supabaseRequest('alertas_horas_extras', 'GET', { query: '?select=*' });
       const overtimeAlertsMapeados = (alertasDb || []).map(a => ({
         id: a.id,
         userId: a.user_id,
@@ -524,14 +538,7 @@ const ControlePonto = () => {
         thresholdHours: parseFloat(a.threshold_hours),
       }));
 
-      // Recurso novo: se a tabela ainda não existir no banco (SQL não rodado),
-      // o app não pode parar de carregar por causa disso — só fica sem o recurso.
-      let alertasInconsDb = [];
-      try {
-        alertasInconsDb = (await supabaseRequest('alertas_inconsistencia', 'GET', { query: '?select=*' })) || [];
-      } catch (e) {
-        console.warn('Avisos de inconsistência indisponíveis (tabela ainda não criada?):', e.message);
-      }
+      const alertasInconsDb = alertasInconsBruto || [];
       const inconsistencyAlertsMapeados = alertasInconsDb.map(a => ({
         id: a.id,
         userId: a.user_id,
@@ -5063,6 +5070,13 @@ const ControlePonto = () => {
       )}
 
       {/* Modal do funcionário para propor correção de horários de um dia inconsistente */}
+      {linkCorrecao && currentUser && !showLogin && (
+        <div className="fixed inset-0 z-[60] bg-white flex flex-col items-center justify-center gap-4 px-6 text-center">
+          <div className="w-10 h-10 border-4 border-indigo-200 border-t-indigo-600 rounded-full animate-spin" />
+          <p className="text-gray-700 font-medium">Abrindo a correção do dia {linkCorrecao.split('-').reverse().slice(0, 2).join('/')}…</p>
+        </div>
+      )}
+
       {myCorrectionModalOpen && (
         <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl w-full sm:max-w-lg max-h-[90vh] overflow-y-auto">
